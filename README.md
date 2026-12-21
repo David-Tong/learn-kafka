@@ -7,5 +7,6 @@
 - [Kubernetes 三节点部署](provision/three-node-kafka.md)：使用 KRaft、StatefulSet 和 `nfs-client` PVC。
 - [Kafka 集群管理](admin/README.md)：查看集群状态，管理主题、配置和消费者组。
 - [Kafka 监控](monitor/README.md)：使用 exporter sidecar、Prometheus 和 Grafana 查看指标。
+- [清理 Kafka 学习环境](cleanup/README.md)：临时停机、删除测试数据和清理 namespace。
 
 部署和监控示例面向学习环境，使用明文通信，不应直接用于生产环境。
