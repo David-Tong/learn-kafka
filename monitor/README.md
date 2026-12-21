@@ -1,172 +1,139 @@
 # 使用 sidecar 监控 Kafka
 
-本文在现有 `kafka-lab` 三节点 StatefulSet 的每个 Pod 中增加一个 [kafka_exporter](https://github.com/danielqsj/kafka_exporter/tree/v1.12.0) sidecar，通过 Service 暴露 `/metrics`，由 Prometheus 抓取并在 Grafana 查询。先完成[三节点部署](../provision/three-node-kafka.md)。
+本文为 `kafka-lab` 三节点 Kafka 的每个 Pod 增加一个 [kafka_exporter](https://github.com/danielqsj/kafka_exporter/tree/v1.12.0) sidecar，通过独立 Service 暴露指标，由 Prometheus 抓取并在 Grafana 查询。开始前先完成[三节点部署](../provision/three-node-kafka.md)。
 
 ```text
-Prometheus (prometheus namespace)
-    --> kafka-exporter Service --> 三个 Pod 的 :9308/metrics
-                                    --> kafka-exporter sidecar
-                                        --> Kafka broker / 集群
+Kafka Pod (Kafka broker + exporter sidecar)
+    exporter :9308/metrics
+        --> kafka-exporter Service
+            --> Prometheus Kubernetes endpoint discovery
+                --> Grafana / PromQL
 ```
 
-sidecar 和 Kafka 容器共享 Pod 网络，`127.0.0.1:9092` 是该 Pod 内 broker 的 bootstrap 地址。连接成功后 exporter 还会根据 Kafka 返回的地址访问其他 broker，所以它也必须能解析和连接各个 `advertised.listeners`。
+Exporter 与 broker 共享 Pod 网络，以 `127.0.0.1:9092` 作为 bootstrap 地址；随后它还会访问 Kafka 返回的其他 broker 地址，因此必须能够解析并连接各 broker 的 `advertised.listeners`。
 
-## 1. 监控环境和范围
+## 1. 前提与监控范围
 
-参考相邻 `learn-prometheus` 仓库：Prometheus 和 Grafana 分别通过 `prometheus-community/prometheus` 和 `grafana/grafana` Helm Chart 安装在 `prometheus` namespace。其示例使用带 `prometheus.io/*` 注解的 Service，由 `kubernetes-service-endpoints` 任务发现并抓取 Pod Endpoint；Grafana 的 Prometheus 数据源地址为 `http://prometheus-server.prometheus.svc.cluster.local:80`。这些是现有环境的配置约定，并非所有 Prometheus 安装的默认行为。
+- Kafka 三个节点和 `kafka-cluster-id` ConfigMap 已正常运行，PVC 已绑定。
+- Prometheus 必须能发现 `kafka-lab` namespace 中的 Service/Endpoints，并能访问 Pod IP 的 9308 端口。
+- 当前 Prometheus 配置页为 [http://master:31870/config](http://master:31870/config)，Targets 页面为 [http://master:31870/targets](http://master:31870/targets)。这是 Prometheus Web UI 的访问地址；Node Exporter 是独立组件，通常在 9100 端口暴露节点指标，不提供 Prometheus 的配置或 Targets 页面。
+- 如果 Grafana 与 Prometheus 都在 Kubernetes 中，Grafana 数据源应指向集群内 Prometheus Service，而不是 Node Exporter，也不要把 `/config` 页面路径填入数据源 URL。
+
+Exporter 提供 broker、topic、分区、副本和消费组 offset/lag 指标；它不是 Kafka JVM 的 JMX 指标采集器。Kafka 请求延迟、JVM 堆和 GC 等需另行配置 JMX exporter。本文使用明文 Kafka 连接和 HTTP 指标端点，仅适用于受信任的学习环境；启用 Kafka TLS/SASL 时需另行配置 exporter 连接、权限和网络策略。
+
+## 2. 部署带 sidecar 的 StatefulSet
+
+[kafka-with-exporter.yaml](./kafka-with-exporter.yaml) 是完整的 Kafka StatefulSet 清单，包含原有 Kafka 容器和 exporter sidecar。它不包含 Kafka 的普通 Service 和 Headless Service。
+
+**删除并重建 StatefulSet 会同时停止三个 Kafka Pod，造成集群中断。** 仅在可接受中断的学习环境操作。删除时保留 `data-kafka-0`、`data-kafka-1`、`data-kafka-2` PVC 和 `kafka-cluster-id` ConfigMap；不要删除 PVC 或重新生成集群 ID。先确认 PVC 均为 `Bound`，从仓库根目录执行：
 
 ```bash
-helm list -n prometheus
-kubectl -n prometheus get pods,svc
-kubectl -n kafka-lab get statefulset kafka
-```
-
-确认 Prometheus、Grafana 和三个 Kafka 节点已经正常运行，Prometheus 可访问 `kafka-lab` 中的 Pod IP:9308，且其服务发现配置和 RBAC 允许发现该 namespace。如果实际 Chart 配置不同，需先调整 Prometheus 的服务发现和权限；**注解本身不会启用抓取**。
-
-`kafka_exporter` 主要提供集群 broker、topic、分区、副本和消费组 offset/lag 指标；不是 Kafka JVM 的 JMX 指标采集器。Kafka 请求延迟、JVM 堆和 GC 等需要另外配置 JMX exporter。这里使用明文 Kafka 连接和 HTTP 指标端点，仅适用于受信任的实验环境；启用 Kafka TLS/SASL 后需要同步调整 exporter 参数、认证权限和网络策略。
-
-## 2. 添加 exporter sidecar
-
-[kafka-exporter-patch.yaml](./kafka-exporter-patch.yaml) 是针对现有 StatefulSet 的 strategic merge patch，不是完整 StatefulSet：
-
-```yaml
-spec:
-  template:
-    spec:
-      containers:
-        - name: kafka-exporter
-          image: danielqsj/kafka-exporter:v1.12.0
-          args:
-            - --kafka.server=127.0.0.1:9092
-            - --kafka.version=4.4.0
-          ports:
-            - name: metrics
-              containerPort: 9308
-          resources:
-            requests:
-              cpu: 50m
-              memory: 64Mi
-            limits:
-              memory: 256Mi
-```
-
-从仓库根目录执行以下命令。修改 Pod 模板会重建 Kafka Pod，**不要在需要无中断服务时直接进行**。下面先暂停自动滚动，再按 `kafka-2`、`kafka-1`、`kafka-0` 顺序更新；每次都要确认节点恢复、ISR 追平，再继续下一步。此操作不需要格式化或删除 PVC。
-
-```bash
-kubectl -n kafka-lab patch statefulset kafka --type=merge \
-  -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":3}}}}'
-kubectl -n kafka-lab patch statefulset kafka --type=strategic \
-  --patch-file monitor/kafka-exporter-patch.yaml
-
-# 先更新 kafka-2
-kubectl -n kafka-lab patch statefulset kafka --type=merge \
-  -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":2}}}}'
-```
-
-等待 `kafka-2` 重建并且两个容器 Ready，检查副本是否恢复：
-
-```bash
-kubectl -n kafka-lab get pods -w
-# 观察完毕后按 Ctrl-C 退出
-kubectl -n kafka-lab get pod kafka-2 -o jsonpath='{.metadata.labels.controller-revision-hash}'; echo
-kubectl -n kafka-lab get statefulset kafka -o jsonpath='{.status.updateRevision}'; echo
-MSYS_NO_PATHCONV=1 kubectl -n kafka-lab exec kafka-0 -c kafka -- \
-  /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka.kafka-lab.svc.cluster.local:9092 \
-  --describe --under-replicated-partitions
-```
-
-确认两个 revision 值相同，Pod 显示 `2/2 Running`，且欠同步分区查询无输出；还应检查 controller 多数派和业务状态。否则停止，不要继续降低 partition。以上 `MSYS_NO_PATHCONV=1` 避免 Windows Git Bash 改写容器内绝对路径。
-
-然后更新其余节点，每次修改后重复上述检查，并将检查的 Pod 名改为对应节点：
-
-```bash
-# 检查 kafka-1 并等待 ISR 恢复后，再执行下一条
-kubectl -n kafka-lab patch statefulset kafka --type=merge \
-  -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":1}}}}'
-
-# 检查 kafka-0 并等待 ISR 恢复
-kubectl -n kafka-lab patch statefulset kafka --type=merge \
-  -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'
+kubectl -n kafka-lab get pvc
+kubectl -n kafka-lab delete statefulset kafka --wait=true
+kubectl apply -f monitor/kafka-with-exporter.yaml
 kubectl -n kafka-lab rollout status statefulset/kafka --timeout=300s
+kubectl -n kafka-lab get pods -o wide
 ```
 
-检查 `kafka-0` 时，请将上面 `kubectl exec` 的目标换成已恢复的 `kafka-1` 或 `kafka-2`。Kafka TCP readiness 不是 ISR 追平检查。exporter 启动早于本地 broker 时可能暂时重启；若持续无法启动，查看其日志。加入 sidecar 后，sidecar 故障也会影响 Pod Ready 和 Service 端点，需关注资源和镜像拉取。
-
-这是对现有资源的 patch；[原始部署清单](../provision/kafka.yaml)本身未包含 sidecar。后续若使用其他工具重建或替换 StatefulSet，必须将 patch 合并到该工具管理的期望配置中，否则监控可能消失。不要同时用多个控制器管理同一 StatefulSet。
-
-## 3. 创建抓取 Service
-
-[kafka-exporter-service.yaml](./kafka-exporter-service.yaml) 只为指标创建独立 Service，不修改 Kafka 客户端使用的 Service：
-
-```yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: kafka-exporter
-  namespace: kafka-lab
-  annotations:
-    prometheus.io/scrape: "true"
-    prometheus.io/path: /metrics
-    prometheus.io/port: "9308"
-spec:
-  selector:
-    app: kafka
-  ports:
-    - name: metrics
-      port: 9308
-      targetPort: metrics
-```
+三个 Pod 应恢复为 `2/2 Running`。等待 controller 多数派和分区副本恢复后再继续。不要执行 `kubectl delete -f provision/kafka.yaml`，因为该清单还包含 Kafka Services。Exporter 启动早于本地 broker 时可能暂时重启；若持续无法启动，检查日志：
 
 ```bash
-kubectl apply -f monitor/kafka-exporter-service.yaml
-kubectl -n kafka-lab get pods -o wide
-kubectl -n kafka-lab get service kafka-exporter
-kubectl -n kafka-lab get endpoints kafka-exporter
 kubectl -n kafka-lab logs kafka-0 -c kafka-exporter --tail=50
 ```
 
-Service selector 与 Kafka Pod 标签匹配；`targetPort: metrics` 指向 sidecar 的 9308 端口。正常情况下 Endpoint 包含三个就绪 Pod 的地址。Prometheus 应抓取三个**独立的 Pod Endpoint**，而不是把负载均衡的 Service 虚拟 IP 作为单一 target。
+Sidecar 故障也会影响 Pod Ready 和 Service Endpoint；注意镜像拉取及资源使用情况。
 
-## 4. 验证 Prometheus 抓取
+## 3. 创建 exporter Service
 
-在终端转发一个 Pod 的 exporter 端口：
+[kafka-exporter-service.yaml](./kafka-exporter-service.yaml) 中的 Service 名称是 `kafka-exporter`，`selector: app: kafka` 则用于选择三个 Kafka Pod；这两个名称用途不同。Prometheus 配置将 Service 名复制为 `service` 标签，因此查询筛选条件是 `service="kafka-exporter"`，不是 `service="kafka"`。Service 同时将名为 `metrics` 的端口映射到 exporter 的 9308 端口，注解供 Prometheus 发现规则使用；**注解本身不会启用抓取**。
+
+从仓库根目录应用 Service 并检查 Endpoint：
+
+```bash
+kubectl apply -f monitor/kafka-exporter-service.yaml
+kubectl -n kafka-lab get service kafka-exporter
+kubectl -n kafka-lab get endpoints kafka-exporter
+```
+
+正常情况下 Endpoint 包含三个就绪 Pod 的地址。
+
+## 4. 配置并验证 Prometheus 抓取
+
+### 检查当前配置
+
+打开 [Prometheus 配置页](http://master:31870/config)，搜索 `kubernetes-service-endpoints`。确认已有 job 使用 Kubernetes `endpoints` 服务发现，并通过 `prometheus.io/scrape: "true"` 注解保留目标。当前生效配置以该页面为准。
+
+如果已经有这样的 job，不需要为 exporter 再添加一份配置。若没有，可将下面的 job 条目追加到 Prometheus 配置的 `scrape_configs` 中；不要覆盖其他 job。配置由 Helm Chart 管理时，应修改 Chart 对应的配置来源并让 Prometheus 重新加载，而不是只改运行中 Pod 的文件。
+
+```yaml
+- job_name: kubernetes-service-endpoints
+  kubernetes_sd_configs:
+    - role: endpoints
+      namespaces:
+        names:
+          - kafka-lab
+  relabel_configs:
+    - source_labels: [__meta_kubernetes_service_annotation_prometheus_io_scrape]
+      action: keep
+      regex: "true"
+    - source_labels: [__meta_kubernetes_endpoint_port_name]
+      action: keep
+      regex: metrics
+    - source_labels: [__meta_kubernetes_service_annotation_prometheus_io_path]
+      action: replace
+      target_label: __metrics_path__
+      regex: (.+)
+    - source_labels: [__meta_kubernetes_namespace]
+      target_label: namespace
+    - source_labels: [__meta_kubernetes_service_name]
+      target_label: service
+```
+
+此 job 发现 `kafka-lab` 中带 scrape 注解、且 Endpoint 端口名为 `metrics` 的目标；该 Service 端口指向 9308。Prometheus 的 ServiceAccount 需要对 `services`、`endpoints` 和 `pods` 有 `get`、`list`、`watch` 权限，Prometheus 也必须能连到 Pod IP 的 9308 端口。
+
+需要检查 RBAC 时，先查看 Prometheus Pod 使用的 ServiceAccount，再将命令中的 `<service-account>` 替换成实际名称。对 `endpoints` 分别替换为 `services` 和 `pods`，检查这些资源的 `list`、`watch` 权限：
+
+```bash
+kubectl -n prometheus get pods -o custom-columns=NAME:.metadata.name,SA:.spec.serviceAccountName
+kubectl auth can-i list endpoints -n kafka-lab --as=system:serviceaccount:prometheus:<service-account>
+kubectl auth can-i watch endpoints -n kafka-lab --as=system:serviceaccount:prometheus:<service-account>
+```
+
+### 验证 exporter 和 Prometheus
+
+先从 Kafka Pod 本地验证 exporter。运行端口转发后，在另一个终端检查指标；完成后按 `Ctrl-C` 结束端口转发：
 
 ```bash
 kubectl -n kafka-lab port-forward pod/kafka-0 9308:9308
 ```
 
-另开终端检查指标；完成后在 port-forward 终端按 `Ctrl-C`：
-
 ```bash
 curl -fsS http://localhost:9308/metrics | grep '^kafka_brokers'
 ```
 
-应能看到 `kafka_brokers`，通常为 `3`。端口通不代表所有 Kafka 指标都成功获取，仍应检查 exporter 日志及 Prometheus 查询。抓取大量 topic 或消费组可能较慢，需结合 Prometheus 的 scrape timeout 调整规模和配置。
+通常应看到 broker 数量为 `3`。随后打开 [Prometheus Targets](http://master:31870/targets)，查找 `kafka-exporter`。正常时应有三个 Pod Endpoint 且状态均为 `UP`；点击 Target 可查看抓取地址和失败原因。
 
-按 `learn-prometheus` 的方式访问 Prometheus：
-
-```bash
-kubectl -n prometheus get service prometheus-server-ext grafana-ext
-kubectl get nodes -o wide
-```
-
-在 Prometheus **Status > Targets** 的 `kubernetes-service-endpoints` 中查找 `namespace="kafka-lab"`、`service="kafka-exporter"`，预期有三个 Target 且均为 `UP`。也可在查询页面运行：
+也可在 Prometheus 查询页面检查抓取状态：
 
 ```promql
 up{job="kubernetes-service-endpoints", namespace="kafka-lab", service="kafka-exporter"}
 ```
 
-每条结果代表一次 exporter 抓取：`1` 表示 HTTP 抓取成功，不等于 Kafka 集群健康；`0` 表示抓取失败。无结果则检查发现配置、RBAC、Service 注解和 Endpoint；如有结果但 `DOWN`，检查 Target 错误、网络策略和 sidecar 日志。实际 job 和标签以 Targets 页面为准。
+每条结果代表一个 exporter target：`1` 表示 HTTP 抓取成功，不代表 Kafka 集群整体健康；`0` 表示抓取失败。无结果时检查 job、RBAC、Service 注解和 Endpoint；Target 为 `DOWN` 时查看 Target 错误、网络连通性和 exporter 日志。实际 job 名称及标签以 Targets 页面为准。
 
 ## 5. PromQL 与 Grafana
 
-每个 sidecar 都采集**整个集群**的元数据和消费组指标，不是只采集同 Pod broker。三个 exporter 的同一分区指标可能重复，直接求和会重复计数；下面先按业务标签取 `max` 去重，再做求和。短时间内各 exporter 观察值可能不同，`max` 只是示例聚合，不是强一致视图。若今后监控多个 Kafka 集群，应增加集群标签并保留在分组中。
+每个 sidecar 都采集整个 Kafka 集群的指标，因此三个 exporter 的同一分区指标可能重复。下面先按业务标签用 `max` 去重，再汇总；短时间内各 exporter 的观测值可能不同，`max` 只是示例聚合，不是强一致视图。
 
 集群 broker 数量：
 
 ```promql
-max(kafka_brokers{namespace="kafka-lab", service="kafka-exporter"})
+max by (namespace, service) (
+  kafka_brokers{namespace="kafka-lab", service="kafka-exporter"}
+)
 ```
+
+预期结果形如 `{namespace="kafka-lab", service="kafka-exporter"} 3`。这里保留 namespace 和 Service 标签，避免聚合后的结果只显示 `{}`。
 
 欠同步分区数量：
 
@@ -186,15 +153,15 @@ sum by (consumergroup, topic) (
 )
 ```
 
-lag 依赖可读取的已提交 offset 和对应权限；尚无消费组、无已提交 offset 或数据不可用时可能没有结果，**不要把无数据当作零**。欠同步分区数据无结果也应先检查抓取及指标，而不是视为健康。
+Lag 依赖可读取的已提交 offset 和对应权限；没有消费组、已提交 offset 或可用数据时可能无结果，不要把无数据当作零。欠同步分区指标无结果时，也应先检查抓取和指标，而不是视为健康。
 
-在 Grafana 的 **Connections > Data sources** 确认现有 `prometheus` 数据源，点击 **Save & test**；然后在 **Explore** 或新 Dashboard 的面板中选择该数据源，粘贴上述 PromQL。按需分别创建抓取状态、broker 数、欠同步分区和消费 lag 面板。Prometheus 和 Grafana 的 NodePort 从上节 Service 输出中读取；若 `*-ext` 不存在，参照 `learn-prometheus` 的访问步骤创建。
+在 Grafana 的 **Connections > Data sources** 确认 Prometheus 数据源并执行 **Save & test**。数据源应指向 Prometheus Server 的集群内 Service 地址；具体 Service 名称以实际部署为准。之后在 **Explore** 或 Dashboard 面板中运行上述 PromQL。
 
 ## 6. 常见问题
 
-- **Pod 无法启动或反复重启**：查看 `kubectl -n kafka-lab describe pod kafka-0` 和 exporter 日志，确认镜像可拉取、本机 9092 可用、DNS 及其他 broker 地址可达。暂停后续滚动，先恢复当前节点。
-- **没有 Target**：确认 Service 注解、selector、Endpoint、Prometheus service discovery 和跨 namespace RBAC；ServiceMonitor 不是本 Helm Chart 的前提。
-- **Target UP 但缺少 Kafka 指标**：检查 exporter 日志、broker 连接、实际 Kafka 版本和权限。示例锁定 exporter `v1.12.0`；该客户端与 Kafka 4.4.0 的实际兼容性应在目标集群验证。
+- **Pod 无法启动或反复重启**：检查 `kubectl -n kafka-lab describe pod kafka-0` 和 exporter 日志，确认镜像可拉取、本机 9092 可用、DNS 及其他 broker 地址可达。
+- **没有 Target**：确认 exporter Service 已创建且有 Endpoint，再检查 Prometheus job、Service 注解和跨 namespace RBAC。
+- **Target 为 UP 但缺少 Kafka 指标**：检查 exporter 日志、broker 连接、Kafka 版本兼容性及权限。
 - **消费 lag 无数据**：确认存在消费者组及其已提交 offset，且 exporter 有权读取 group 和 topic 元数据。
 
 参考：[kafka_exporter v1.12.0](https://github.com/danielqsj/kafka_exporter/tree/v1.12.0)、[Prometheus 查询](https://prometheus.io/docs/prometheus/latest/querying/basics/)。
